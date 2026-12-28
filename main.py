@@ -34,8 +34,10 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 import aiosqlite
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
-from telethon.tl.types import ChatInviteAlready
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, GetFullChatRequest
+from telethon.tl.functions.channels import GetFullChannelRequest
+from telethon.tl.functions.phone import GetGroupParticipantsRequest
+from telethon.tl.types import ChatInviteAlready, Channel
 from telethon.utils import get_peer_id
 from pytgcalls import PyTgCalls
 
@@ -76,6 +78,12 @@ VAD_SIL = float(os.getenv("VAD_SIL", "0.25"))       # bu kadar sessizlikte Gemin
 MUTE_TAIL = float(os.getenv("MUTE_TAIL", "0.4"))     # bot sustuktan sonra bu kadar daha dinleme
 SPK_HOLD = float(os.getenv("SPK_HOLD", "1.2"))       # konuşan bu kadar susmadan başkasına geçilmez
 DIAG_INTERVAL = float(os.getenv("DIAG_INTERVAL", "0"))  # >0: yöneticiye periyodik durum raporu
+NAME_RULE = (
+    " KİMLİK: Sana her konuşmada konuşan kişinin adı '(Bilgi: ...)' notuyla verilir. "
+    "O adı kullanarak ona ismiyle hitap et (ör. 'Ahmet, sen ne dersin?'). "
+    "Ad notunu asla sesli okuma ve notta yazmayan bir ad uydurma. "
+    "Adı bilinmiyorsa 'adını göremiyorum' gibi doğal bir şey söyle."
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("solenler")
@@ -98,7 +106,7 @@ S = {"on": False, "chat": None, "out": bytearray(), "in_q": None, "tasks": [],
 _stats = {}
 _STAT_KEYS = ("frames", "loud", "max_level", "switch", "busy_drop", "queue_drop", "blocked",
               "gem_in", "gem_silence", "gem_bytes", "gem_turns", "interrupts",
-              "out_frames", "out_drop", "send_errors")
+              "out_frames", "out_drop", "send_errors", "notes")
 for _k in _STAT_KEYS:
     _stats[_k] = 0
 _err_count = {}
@@ -223,6 +231,7 @@ async def on_incoming(update: StreamFrames):
             if S["spk"] is not None:
                 _stats["switch"] += 1
             S["spk"], S["rs_in"] = fr.ssrc, None
+            S["notes"].put_nowait(fr.ssrc)  # konuşan değişti: adını Gemini'ye bildir
         if S["spk"] is None or fr.ssrc != S["spk"]:
             continue
         if loud:
@@ -247,6 +256,13 @@ async def g_send(sess):
     q = S["in_q"]
     quiet_until = 0.0
     while True:
+        while not S["notes"].empty():  # önce konuşanın adı notu, sonra o kişinin sesi
+            try:
+                await _send_speaker_note(sess, S["notes"].get_nowait())
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                _report_err("konuşan adı notu", e)
         if bot_busy():
             while not q.empty():
                 q.get_nowait()
@@ -281,7 +297,7 @@ def live_config():
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=GEMINI_PERSONA,
+        system_instruction=GEMINI_PERSONA + NAME_RULE,
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -347,6 +363,90 @@ async def g_recv(sess):
                 if said:
                     log.info("Cevap: %s", "".join(said).strip()[:200])
                     said = []
+
+
+def _clean_name(s):
+    s = "".join(ch for ch in (s or "") if ch.isprintable())
+    return re.sub(r'[\[\]<>{}"`()]', "", s).strip()[:40]
+
+
+async def _get_gcall():
+    """Sesli sohbetin kimliğini (InputGroupCall) bir kez alır, sonra önbellekten kullanır."""
+    if S.get("gcall") is None:
+        ent = S["entity"]
+        if isinstance(ent, Channel):
+            full = await user_client(GetFullChannelRequest(ent))
+        else:
+            full = await user_client(GetFullChatRequest(ent.id))
+        gcall = full.full_chat.call
+        if gcall is None:
+            raise RuntimeError("aktif sesli sohbet bulunamadı")
+        S["gcall"] = gcall
+    return S["gcall"]
+
+
+async def refresh_roster():
+    """Sesli sohbetteki herkesi okur: ssrc -> (ad, user_id, kendisi_mi)."""
+    async with S["roster_lock"]:
+        try:
+            gcall = await _get_gcall()
+            roster, off = {}, ""
+            for _ in range(5):
+                res = await user_client(GetGroupParticipantsRequest(
+                    call=gcall, ids=[], sources=[], offset=off, limit=100))
+                users = {u.id: u for u in res.users}
+                for p in res.participants:
+                    uid = getattr(p.peer, "user_id", None)
+                    u = users.get(uid)
+                    name = _clean_name((u.first_name or u.username or "") if u else "")
+                    me = bool(getattr(p, "self", False))
+                    roster[p.source & 0xFFFFFFFF] = (name or None, uid, me)
+                off = getattr(res, "next_offset", "") or ""
+                if not off or not res.participants:
+                    break
+            S["roster"], S["roster_t"] = roster, time.time()
+        except Exception:
+            S["gcall"] = None  # sohbet yeniden açılmış olabilir: kimliği yeniden al
+            raise
+
+
+async def _roster_loop():
+    fails = 0
+    while S["on"]:
+        try:
+            await refresh_roster()
+            fails = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            fails += 1
+            if fails in (1, 10):
+                _report_err("katılımcı listesi", e)
+        await asyncio.sleep(4)
+
+
+async def _send_speaker_note(sess, ssrc):
+    """Konuşanın adını, sesi Gemini'ye ulaşmadan önce bir bağlam notu olarak gönderir."""
+    key = ssrc & 0xFFFFFFFF
+    if key not in S["roster"] and time.time() - S["roster_t"] > 1.0:
+        try:
+            await asyncio.wait_for(refresh_roster(), 3)
+        except Exception:
+            pass
+    r = S["roster"].get(key)
+    if r and r[2]:  # botun kendi hesabı
+        return
+    name = r[0] if r else None
+    if name:
+        text = f"(Bilgi: şu an konuşan kişinin adı {name}. Ona bu adla hitap edebilirsin. Bu notu sesli söyleme.)"
+    else:
+        text = ("(Bilgi: şu an konuşan kişinin adını bilmiyorsun. Ad uydurma. "
+                "Bu notu sesli söyleme.)")
+    await sess.send_client_content(
+        turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=False)
+    _stats["notes"] += 1
+    if _stats["notes"] <= 3:
+        notify(f"DIAG konuşan notu: {name or 'bilinmiyor'}")
 
 
 async def _greet(sess):
@@ -481,7 +581,7 @@ async def _diag_loop(chat_id):
 # Oturum yaşam döngüsü
 # ---------------------------------------------------------------------------
 
-async def _start_audio_ai(chat_id: int):
+async def _start_audio_ai(chat_id: int, entity=None):
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY Railway değişkeni eksik.")
     if call_engine is None:
@@ -492,7 +592,9 @@ async def _start_audio_ai(chat_id: int):
     for k in _STAT_KEYS:
         _stats[k] = 0
     _err_count.clear()
-    S.update(on=True, chat=chat_id, out=bytearray(), in_q=asyncio.Queue(), handle=None, greeted=False,
+    S.update(on=True, chat=chat_id, entity=entity, out=bytearray(), in_q=asyncio.Queue(),
+             notes=asyncio.Queue(), roster={}, roster_t=0.0, roster_lock=asyncio.Lock(), gcall=None,
+             handle=None, greeted=False,
              session=None, rs_in=None, rs_out=None, ch=REC_CH, chk=False, spk=None, spk_t=0.0,
              turn_audio=False, last_audio=0.0, mute_until=0.0,
              noint=GEMINI_NO_INTERRUPT, think=GEMINI_THINK_OFF,
@@ -508,7 +610,8 @@ async def _start_audio_ai(chat_id: int):
         raise
     notify("DIAG PyTgCalls play + record başarılı")
 
-    S["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session())]
+    S["tasks"] = [asyncio.ensure_future(g_play()), asyncio.ensure_future(g_session()),
+                  asyncio.ensure_future(_roster_loop())]
     if DIAG_INTERVAL > 0:
         S["tasks"].append(asyncio.ensure_future(_diag_loop(chat_id)))
     for t in S["tasks"]:
@@ -713,7 +816,7 @@ async def voice_join(call: CallbackQuery):
             )
             active_chat_id = chat_id
             try:
-                await _start_audio_ai(chat_id)
+                await _start_audio_ai(chat_id, entity)
             except Exception:
                 active_chat_id = None
                 raise
