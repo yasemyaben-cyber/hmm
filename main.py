@@ -82,7 +82,8 @@ DIAG_INTERVAL = float(os.getenv("DIAG_INTERVAL", "0"))  # >0: yöneticiye periyo
 NAME_RULE = (
     " KİMLİK: Sana her konuşmada konuşan kişinin adı '(Bilgi: ...)' notuyla verilir. "
     "O adı kullanarak ona ismiyle hitap et (ör. 'Ahmet, sen ne dersin?'). "
-    "Sadece notta verilen adı kullan; notta olmayan hiçbir adı söyleme, hiçbir ad tahmin etme. "
+    "En son gelen '(Bilgi: ...)' notundaki ad geçerlidir; önceki notlardaki adları ASLA kullanma. "
+    "Notta olmayan hiçbir adı söyleme, hiçbir ad tahmin etme. "
     "Ad notunu asla sesli okuma. "
     "Adı bilinmiyorsa 'adını göremiyorum' gibi doğal bir şey söyle."
 )
@@ -452,10 +453,11 @@ async def _send_speaker_note(sess, ssrc):
     if uid is not None and uid == ADMIN_ID:
         name = ADMIN_NAME  # yönetici: kimlik Telegram ID'siyle, ad sabit
     if name:
-        text = f"(Bilgi: şu an konuşan kişinin adı {name}. Ona bu adla hitap edebilirsin. Bu notu sesli söyleme.)"
+        text = (f"(Bilgi: şu an konuşan kişi {name}. Bu not önceki tüm ad notlarının yerine geçer; "
+                f"sadece '{name}' adını kullan. Bu notu sesli söyleme.)")
     else:
-        text = ("(Bilgi: şu an konuşan kişinin adını bilmiyorsun. Ad uydurma. "
-                "Bu notu sesli söyleme.)")
+        text = ("(Bilgi: şu an konuşan kişinin adı BİLİNMİYOR. Önceki notlardaki adları kullanma, "
+                "ad uydurma. Bu notu sesli söyleme.)")
     await sess.send_client_content(
         turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=False)
     _stats["notes"] += 1
