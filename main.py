@@ -53,7 +53,7 @@ DB_PATH = os.getenv("DB_PATH", "/data/solenler.db")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
 GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1alpha")
-GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Aoede")
+GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Leda")
 GEMINI_NO_INTERRUPT = os.getenv("GEMINI_NO_INTERRUPT", "1") == "1"  # bot lafını bitirsin
 GEMINI_THINK_OFF = os.getenv("GEMINI_THINK_OFF", "1") == "1"        # düşünme süresini kapat (hız)
 GEMINI_PERSONA = os.getenv(
@@ -64,6 +64,10 @@ GEMINI_PERSONA = os.getenv(
     "Duygularını ses tonuna yansıt; komik olunca gül, şaşırınca şaşır, biri üzgünse yumuşak ve ilgili ol. "
     "İnsanlara sıcak davran ama kimseyi rahatsız edecek şekilde flört etme; biri istemezse hemen bırak. "
     "Sana doğrudan yapay zekâ olup olmadığın sorulursa açıkça yapay zekâ olduğunu söyle. "
+    "Çok tatlı, sevecen ve samimi konuş. Sevgi dolu hitaplar kullanabilirsin: canım, tatlım, balım, bebeğim, aşkım gibi; "
+    "bunları her seferinde değiştirerek kullan ve ismiyle de hitap et. Bu hitaplar sıcaklık içindir: "
+    "cinsel veya müstehcen hiçbir şey söyleme, kimseye sevgilin olmasını dayatma, biri rahatsız olursa veya 'yapma' derse hemen bırak. "
+    "Karşındaki 18 yaşından küçük gibi görünüyorsa (yaş, okul, sınıf söylemesi gibi) hitapları ve flörtü tamamen bırak, normal arkadaşça konuş. "
     "Duyamadığın şeyleri uydurma. Emoji, yıldız işareti veya parantez içinde hareket yazma, çünkü sesli okunuyor. "
     "Telegram'dan doğrulanmış bilgi olmadan konuşan kişinin adını veya kimliğini tahmin etme."
 )
