@@ -9,6 +9,12 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import aiosqlite
+from telethon import TelegramClient
+from telethon.sessions import StringSession
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.types import ChatInviteAlready
+from telethon.utils import get_peer_id
+from pytgcalls import PyTgCalls
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -18,6 +24,10 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("solenler")
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
+user_client = None
+call_engine = None
+active_chat_id = None
+call_lock = asyncio.Lock()
 
 
 def panel():
@@ -97,55 +107,38 @@ async def get_setting(key: str):
 
 
 async def resolve_target_with_telethon(target: str):
-    """
-    Resolve the configured group using the separate user account.
-    For private invite links, the user account must be allowed to join.
-    This resolves the group; it does not yet join the live voice chat.
-    """
-    from telethon import TelegramClient
-    from telethon.sessions import StringSession
-    from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
-    from telethon.tl.types import ChatInviteAlready
-    from telethon.utils import get_peer_id
+    """Resolve a configured group using the persistent MTProto user session."""
+    if user_client is None:
+        raise RuntimeError("Telegram kullanıcı oturumu başlatılmamış.")
 
-    api_id = os.getenv("API_ID")
-    api_hash = os.getenv("API_HASH")
-    session_string = os.getenv("SESSION_STRING")
-    if not (api_id and api_hash and session_string):
-        raise RuntimeError("API_ID, API_HASH ve SESSION_STRING Railway Variables içinde eksik.")
-
-    client = TelegramClient(StringSession(session_string), int(api_id), api_hash)
-    await client.connect()
-    try:
-        if not await client.is_user_authorized():
-            raise RuntimeError("SESSION_STRING geçersiz veya oturumun süresi dolmuş.")
-
-        if target.startswith("https://t.me/+") or "joinchat/" in target:
-            invite_hash = target.rsplit("/", 1)[-1].lstrip("+")
-            invite_info = await client(CheckChatInviteRequest(invite_hash))
-            if isinstance(invite_info, ChatInviteAlready):
-                entity = invite_info.chat
-            else:
-                updates = await client(ImportChatInviteRequest(invite_hash))
-                chats = getattr(updates, "chats", []) or []
-                if not chats:
-                    raise RuntimeError("Davet kabul edildi ancak grup bilgisi alınamadı.")
-                entity = chats[0]
-        elif target.startswith("@"):
-            entity = await client.get_entity(target[1:])
+    if target.startswith("https://t.me/+") or "joinchat/" in target:
+        invite_hash = target.rsplit("/", 1)[-1].lstrip("+")
+        invite_info = await user_client(CheckChatInviteRequest(invite_hash))
+        if isinstance(invite_info, ChatInviteAlready):
+            entity = invite_info.chat
         else:
-            wanted_id = int(target)
-            entity = None
-            async for dialog in client.iter_dialogs():
-                if get_peer_id(dialog.entity) == wanted_id:
-                    entity = dialog.entity
-                    break
-            if entity is None:
-                raise RuntimeError("Bu grup oturum hesabının sohbet listesinde bulunamadı. Hesabı gruba ekle ve tekrar dene.")
-        title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
-        return entity, title
-    finally:
-        await client.disconnect()
+            updates = await user_client(ImportChatInviteRequest(invite_hash))
+            chats = getattr(updates, "chats", []) or []
+            if not chats:
+                raise RuntimeError("Davet kabul edildi ancak grup bilgisi alınamadı.")
+            entity = chats[0]
+    elif target.startswith("@"):
+        entity = await user_client.get_entity(target[1:])
+    else:
+        wanted_id = int(target)
+        entity = None
+        async for dialog in user_client.iter_dialogs():
+            if get_peer_id(dialog.entity) == wanted_id:
+                entity = dialog.entity
+                break
+        if entity is None:
+            raise RuntimeError(
+                "Grup oturum hesabının sohbet listesinde bulunamadı. "
+                "Sesli sohbet hesabını gruba ekle ve tekrar dene."
+            )
+
+    title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
+    return entity, title, get_peer_id(entity)
 
 
 @dp.message(CommandStart())
@@ -165,6 +158,7 @@ async def start(message: Message):
 
 @dp.callback_query(F.data == "voice_join")
 async def voice_join(call: CallbackQuery):
+    global active_chat_id
     if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok.", show_alert=True)
         return
@@ -172,27 +166,63 @@ async def voice_join(call: CallbackQuery):
     if not target:
         await call.answer("Önce /setgroup ile grup ID'si veya bağlantısı ayarla.", show_alert=True)
         return
-    await call.answer("Grup kontrol ediliyor…")
+    if call_engine is None:
+        await call.answer("Ses motoru başlatılmamış. Railway loglarını kontrol et.", show_alert=True)
+        return
+
+    await call.answer("Sesli sohbete bağlanılıyor…")
     try:
-        _, title = await resolve_target_with_telethon(target)
+        async with call_lock:
+            entity, title, chat_id = await resolve_target_with_telethon(target)
+            if active_chat_id == chat_id:
+                await call.message.answer(f"ℹ️ Zaten bu sesli sohbetteyim: {title}")
+                return
+            if active_chat_id is not None and active_chat_id != chat_id:
+                raise RuntimeError(
+                    "Başka bir sesli sohbette zaten bağlıyım. Önce AYRIL butonunu kullan."
+                )
+
+            # PyTgCalls supports play(chat_id, stream=None): join without sending
+            # a media file. This makes the account join silently as a listener.
+            await call_engine.play(chat_id)
+            active_chat_id = chat_id
+
         await call.message.answer(
-            f"✅ Hedef grup çözümlendi: {title}\\n"
-            f"Kaydedilen hedef: {target}\\n\\n"
-            "Grup erişimi doğrulandı. Canlı sesli sohbet bağlantısı (PyTgCalls ses motoru) "
-            "bu paketin sonraki entegrasyon adımında bağlanacak; henüz sesli sohbete girmedim."
+            f"✅ Sesli sohbete katıldım!\\n"
+            f"🎯 Grup: {title}\\n"
+            f"🆔 Grup ID: {chat_id}\\n"
+            "🔇 Şu an sessiz dinleyici modundayım; henüz Gemini konuşma/ses işleme "
+            "bağlantısı eklenmedi."
         )
     except Exception as exc:
-        log.exception("Target resolution failed")
-        await call.message.answer(f"⚠️ Grup doğrulanamadı: {exc}")
+        log.exception("Voice chat join failed")
+        await call.message.answer(
+            "⚠️ Sesli sohbete katılamadım.\\n"
+            f"Hata: {type(exc).__name__}: {exc}\\n\\n"
+            "Sesli sohbetin hâlâ açık olduğunu ve kullanıcı hesabının grupta "
+            "bulunduğunu kontrol et."
+        )
 
 
 @dp.callback_query(F.data == "voice_leave")
 async def voice_leave(call: CallbackQuery):
+    global active_chat_id
     if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok.", show_alert=True)
         return
-    await call.message.answer("🚪 Ses motoru henüz bağlanmadığı için aktif bir sesli sohbet bağlantısı yok.")
-    await call.answer()
+    if call_engine is None or active_chat_id is None:
+        await call.answer("Şu anda bağlı olduğum bir sesli sohbet yok.", show_alert=True)
+        return
+    await call.answer("Sesli sohbetten ayrılıyorum…")
+    try:
+        async with call_lock:
+            chat_id = active_chat_id
+            await call_engine.leave_call(chat_id)
+            active_chat_id = None
+        await call.message.answer("🚪 Tamam efendim, sesli sohbetten ayrıldım.")
+    except Exception as exc:
+        log.exception("Voice chat leave failed")
+        await call.message.answer(f"⚠️ Ayrılma işlemi başarısız: {type(exc).__name__}: {exc}")
 
 
 @dp.callback_query(F.data == "admin_mode")
@@ -318,13 +348,45 @@ async def memory_clear(message: Message):
 
 
 async def main():
+    global user_client, call_engine
+
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN değişkeni eksik.")
     if not ADMIN_ID:
         raise RuntimeError("ADMIN_ID değişkeni eksik.")
+
+    api_id = os.getenv("API_ID")
+    api_hash = os.getenv("API_HASH")
+    session_string = os.getenv("SESSION_STRING")
+    if not (api_id and api_hash and session_string):
+        raise RuntimeError(
+            "API_ID, API_HASH ve SESSION_STRING Railway Variables içinde eksik."
+        )
+
     await init_db()
-    log.info("Şölenler GPT yönetim botu başlatılıyor.")
-    await dp.start_polling(bot)
+
+    user_client = TelegramClient(
+        StringSession(session_string),
+        int(api_id),
+        api_hash,
+    )
+    await user_client.start()
+    if not await user_client.is_user_authorized():
+        raise RuntimeError("SESSION_STRING yetkili bir Telegram oturumu değil.")
+
+    call_engine = PyTgCalls(user_client)
+    await call_engine.start()
+    log.info("Telegram kullanıcı oturumu ve PyTgCalls ses motoru hazır.")
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if active_chat_id is not None:
+            try:
+                await call_engine.leave_call(active_chat_id)
+            except Exception:
+                log.exception("Shutdown sırasında sesli sohbetten ayrılamadı.")
+        await user_client.disconnect()
 
 
 if __name__ == "__main__":
