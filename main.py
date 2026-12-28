@@ -56,6 +56,7 @@ GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1alpha")
 GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Leda")
 GEMINI_NO_INTERRUPT = os.getenv("GEMINI_NO_INTERRUPT", "1") == "1"  # bot lafını bitirsin
 GEMINI_THINK_OFF = os.getenv("GEMINI_THINK_OFF", "1") == "1"        # düşünme süresini kapat (hız)
+GEMINI_AFFECTIVE = os.getenv("GEMINI_AFFECTIVE", "1") == "1"  # duygusal ton: daha sıcak, yumuşak konuşma (biraz gecikme ekleyebilir)
 GEMINI_PERSONA = os.getenv(
     "GEMINI_PERSONA",
     "Sen Buse'sin. 23 yaşında, İzmirli, Ege Üniversitesi'nde Psikoloji 3. sınıf okuyan, sıcacık, sempatik ve cana yakın bir kızsın. "
@@ -64,7 +65,7 @@ GEMINI_PERSONA = os.getenv(
     "Duygularını ses tonuna yansıt; komik olunca gül, şaşırınca şaşır, biri üzgünse yumuşak ve ilgili ol. "
     "İnsanlara sıcak davran ama kimseyi rahatsız edecek şekilde flört etme; biri istemezse hemen bırak. "
     "Sana doğrudan yapay zekâ olup olmadığın sorulursa açıkça yapay zekâ olduğunu söyle. "
-    "Çok tatlı, sevecen ve samimi konuş. Sevgi dolu hitaplar kullanabilirsin: canım, tatlım, balım, bebeğim, aşkım gibi; "
+    "Sesin çok tatlı, yumuşak ve sevimli olsun; yavaş, sıcak konuş, arada kıkırdayabilirsin. Sevgi dolu hitaplar kullanabilirsin: canım, tatlım, balım, bebeğim, aşkım gibi; "
     "bunları her seferinde değiştirerek kullan ve ismiyle de hitap et. Bu hitaplar sıcaklık içindir: "
     "cinsel veya müstehcen hiçbir şey söyleme, kimseye sevgilin olmasını dayatma, biri rahatsız olursa veya 'yapma' derse hemen bırak. "
     "Karşındaki 18 yaşından küçük gibi görünüyorsa (yaş, okul, sınıf söylemesi gibi) hitapları ve flörtü tamamen bırak, normal arkadaşça konuş. "
@@ -322,6 +323,8 @@ def live_config():
         context_window_compression=t.ContextWindowCompressionConfig(sliding_window=t.SlidingWindow()),
         session_resumption=t.SessionResumptionConfig(handle=S["handle"]),
     )
+    if S["aff"]:
+        kw["enable_affective_dialog"] = True  # duygusal ton: daha sıcak, sevimli konuşma
     ric = {}
     if S["noint"]:  # konuşurken biri girerse bot kesilmesin
         ric["activity_handling"] = t.ActivityHandling.NO_INTERRUPTION
@@ -525,6 +528,10 @@ async def g_session():
                 S["think"], fails = False, 0
                 notify("UYARI düşünme ayarı kapatıldı (model desteklemiyor)")
                 continue
+            if S["aff"] and fails == 1 and "ffective" in msg:
+                S["aff"], fails = False, 0
+                notify("UYARI duygu modu kapatıldı (model desteklemiyor)")
+                continue
             if S["noint"] and fails == 1 and any(k in msg for k in ("ctivity", "ealtime", "nterrupt")):
                 S["noint"], fails = False, 0
                 notify("UYARI araya girme engeli kapatıldı (model desteklemiyor)")
@@ -627,7 +634,7 @@ async def _start_audio_ai(chat_id: int, entity=None):
              handle=None, greeted=False, session_name=None,
              session=None, rs_in=None, rs_out=None, ch=REC_CH, chk=False, spk=None, spk_t=0.0,
              turn_audio=False, last_audio=0.0, mute_until=0.0,
-             noint=GEMINI_NO_INTERRUPT, think=GEMINI_THINK_OFF,
+             noint=GEMINI_NO_INTERRUPT, think=GEMINI_THINK_OFF, aff=GEMINI_AFFECTIVE,
              gemini=genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": GEMINI_API_VERSION}))
 
     try:
