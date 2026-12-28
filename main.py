@@ -1,10 +1,12 @@
 import asyncio
 import logging
 import os
+import re
+from urllib.parse import urlparse
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, CallbackQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import aiosqlite
 
@@ -13,6 +15,7 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "/data/solenler.db")
 
 logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("solenler")
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
@@ -30,6 +33,29 @@ def panel():
 
 def is_admin(user_id: int) -> bool:
     return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+
+def normalize_target(raw: str) -> str:
+    """Accept numeric Telegram chat IDs and t.me public/private invite links."""
+    value = raw.strip()
+    if re.fullmatch(r"-100\d{5,}", value) or re.fullmatch(r"-?\d{5,}", value):
+        return value
+    if value.startswith("@") and re.fullmatch(r"@[A-Za-z0-9_]{5,}", value):
+        return value
+    if not re.match(r"^https?://", value, re.I):
+        value = "https://" + value
+    parsed = urlparse(value)
+    if parsed.netloc.lower() not in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}:
+        raise ValueError("Yalnızca Telegram grup ID'si veya t.me bağlantısı kabul edilir.")
+    path = parsed.path.strip("/")
+    if not path:
+        raise ValueError("Telegram bağlantısı eksik.")
+    if path.startswith("+") or path.startswith("joinchat/"):
+        return "https://t.me/" + path
+    username = path.split("/")[0]
+    if username in {"c", "addstickers", "share"} or not re.fullmatch(r"[A-Za-z0-9_]{5,}", username):
+        raise ValueError("Bu bağlantı bir grup kullanıcı adı veya davet bağlantısı gibi görünmüyor.")
+    return "@" + username
 
 
 async def init_db():
@@ -70,15 +96,69 @@ async def get_setting(key: str):
         return row[0] if row else None
 
 
+async def resolve_target_with_telethon(target: str):
+    """
+    Resolve the configured group using the separate user account.
+    For private invite links, the user account must be allowed to join.
+    This resolves the group; it does not yet join the live voice chat.
+    """
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+    from telethon.tl.types import ChatInviteAlready
+    from telethon.utils import get_peer_id
+
+    api_id = os.getenv("API_ID")
+    api_hash = os.getenv("API_HASH")
+    session_string = os.getenv("SESSION_STRING")
+    if not (api_id and api_hash and session_string):
+        raise RuntimeError("API_ID, API_HASH ve SESSION_STRING Railway Variables içinde eksik.")
+
+    client = TelegramClient(StringSession(session_string), int(api_id), api_hash)
+    await client.connect()
+    try:
+        if not await client.is_user_authorized():
+            raise RuntimeError("SESSION_STRING geçersiz veya oturumun süresi dolmuş.")
+
+        if target.startswith("https://t.me/+") or "joinchat/" in target:
+            invite_hash = target.rsplit("/", 1)[-1].lstrip("+")
+            invite_info = await client(CheckChatInviteRequest(invite_hash))
+            if isinstance(invite_info, ChatInviteAlready):
+                entity = invite_info.chat
+            else:
+                updates = await client(ImportChatInviteRequest(invite_hash))
+                chats = getattr(updates, "chats", []) or []
+                if not chats:
+                    raise RuntimeError("Davet kabul edildi ancak grup bilgisi alınamadı.")
+                entity = chats[0]
+        elif target.startswith("@"):
+            entity = await client.get_entity(target[1:])
+        else:
+            wanted_id = int(target)
+            entity = None
+            async for dialog in client.iter_dialogs():
+                if get_peer_id(dialog.entity) == wanted_id:
+                    entity = dialog.entity
+                    break
+            if entity is None:
+                raise RuntimeError("Bu grup oturum hesabının sohbet listesinde bulunamadı. Hesabı gruba ekle ve tekrar dene.")
+        title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(target)
+        return entity, title
+    finally:
+        await client.disconnect()
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
     if not is_admin(message.from_user.id):
         await message.answer("Bu yönetim panelini kullanma yetkin yok.")
         return
+    target = await get_setting("target_group")
+    target_text = target or "Henüz belirlenmedi"
     await message.answer(
-        "🤖 Şölenler GPT yönetim paneli\\n\\n"
-        "İlk aşama hazır: panel, yönetici doğrulaması ve kalıcı hafıza altyapısı.\\n"
-        "Sesli sohbet bağlantısı bir sonraki aşamada eklenecek.",
+        "🤖 Şölenler GPT yönetim paneli\\n"
+        f"🎯 Hedef: {target_text}\\n\\n"
+        "Grup ID'si veya Telegram davet bağlantısı kaydedebilirsin.",
         reply_markup=panel(),
     )
 
@@ -90,13 +170,20 @@ async def voice_join(call: CallbackQuery):
         return
     target = await get_setting("target_group")
     if not target:
-        await call.answer("Önce /setgroup ile grup ID'sini ayarla.", show_alert=True)
+        await call.answer("Önce /setgroup ile grup ID'si veya bağlantısı ayarla.", show_alert=True)
         return
-    await call.message.answer(
-        f"🎙 Hedef grup: {target}\\n"
-        "Sesli sohbet köprüsü henüz bağlanmadı. Bu buton şu an hedef grubu kontrol ediyor."
-    )
-    await call.answer()
+    await call.answer("Grup kontrol ediliyor…")
+    try:
+        _, title = await resolve_target_with_telethon(target)
+        await call.message.answer(
+            f"✅ Hedef grup çözümlendi: {title}\\n"
+            f"Kaydedilen hedef: {target}\\n\\n"
+            "Grup erişimi doğrulandı. Canlı sesli sohbet bağlantısı (PyTgCalls ses motoru) "
+            "bu paketin sonraki entegrasyon adımında bağlanacak; henüz sesli sohbete girmedim."
+        )
+    except Exception as exc:
+        log.exception("Target resolution failed")
+        await call.message.answer(f"⚠️ Grup doğrulanamadı: {exc}")
 
 
 @dp.callback_query(F.data == "voice_leave")
@@ -104,7 +191,7 @@ async def voice_leave(call: CallbackQuery):
     if not is_admin(call.from_user.id):
         await call.answer("Yetkin yok.", show_alert=True)
         return
-    await call.message.answer("🚪 Ayrıl komutu alındı. Sesli sohbet motoru sonraki aşamada bağlanacak.")
+    await call.message.answer("🚪 Ses motoru henüz bağlanmadığı için aktif bir sesli sohbet bağlantısı yok.")
     await call.answer()
 
 
@@ -142,10 +229,28 @@ async def set_group(message: Message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) != 2:
-        await message.answer("Kullanım: /setgroup -1001234567890")
+        await message.answer(
+            "Kullanım örnekleri:\\n"
+            "/setgroup -1001989415915\\n"
+            "/setgroup https://t.me/grupadi\\n"
+            "/setgroup https://t.me/+DavetKodu"
+        )
         return
-    await set_setting("target_group", parts[1].strip())
-    await message.answer("✅ Hedef grup kaydedildi: " + parts[1].strip())
+    try:
+        target = normalize_target(parts[1])
+    except ValueError as exc:
+        await message.answer(f"❌ {exc}")
+        return
+    await set_setting("target_group", target)
+    await message.answer(f"✅ Hedef kaydedildi: {target}\\nŞimdi KATIL butonuyla grup erişimini kontrol edebilirsin.")
+
+
+@dp.message(Command("target"))
+async def show_target(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    target = await get_setting("target_group")
+    await message.answer("🎯 Kayıtlı hedef: " + (target or "Yok"))
 
 
 @dp.message(Command("memory_add"))
@@ -218,7 +323,7 @@ async def main():
     if not ADMIN_ID:
         raise RuntimeError("ADMIN_ID değişkeni eksik.")
     await init_db()
-    logging.info("Şölenler GPT yönetim botu başlatılıyor.")
+    log.info("Şölenler GPT yönetim botu başlatılıyor.")
     await dp.start_polling(bot)
 
 

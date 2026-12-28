@@ -1,23 +1,17 @@
-# Şölenler GPT — Aşama 1
+# Şölenler GPT — Aşama 2: Grup hedefi çözümleme
 
-Bu sürüm Telegram yönetim botu panelini, yönetici ID kontrolünü, hedef grup ayarını,
-yönetici modunu ve SQLite tabanlı kalıcı hafıza komutlarını kurar.
+## Güncellemeler
+- `/setgroup` komutu sayısal grup ID'si, `@kullaniciadi`, `https://t.me/kullaniciadi`,
+  `https://t.me/+DavetKodu` ve eski `joinchat` davet biçimlerini kabul eder.
+- KATIL butonu, `API_ID`, `API_HASH` ve `SESSION_STRING` üzerinden Telethon ile hedefi çözmeyi dener.
+- `/target` kayıtlı hedefi gösterir.
+- Özel davet bağlantıları, oturum hesabının gruba katılmasına izin veriyorsa içe aktarılır.
 
 ## Railway
-1. Bu projeyi GitHub deposuna yükleyin.
-2. Railway'de GitHub deposundan yeni servis oluşturun.
-3. Variables bölümüne `.env.example` içindeki değişkenleri ekleyin.
-4. Servise `/data` mount path'i ile bir Volume bağlayın.
-5. Deploy edin.
+Önceki Railway Variables değerlerini koru. `API_ID`, `API_HASH` ve `SESSION_STRING` artık
+KATIL butonunun hedef grubu doğrulaması için de kullanılır. `/data` Volume bağlı olmalı.
 
-## Komutlar
-- `/start` — yönetim paneli
-- `/setgroup -100...` — hedef grup ID'sini kaydet
-- `/memory_add USER_ID | bilgi` — hafızaya bilgi ekle
-- `/memory_list USER_ID` — hafızayı görüntüle
-- `/memory_clear USER_ID` — kişinin hafızasını sil
-
-## Önemli
-Bu ilk aşamada KATIL ve AYRIL butonları henüz Telegram sesli sohbetine bağlanmaz.
-Ses motoru, kullanıcı hesabının MTProto oturumu ve PyTgCalls ile ikinci aşamada
-entegre edilecektir. API anahtarlarını veya SESSION_STRING değerini kimseyle paylaşmayın.
+## Şeffaf durum
+Bu aşama hedef grubu bulur ve erişimi doğrular. Henüz canlı sesli sohbetine katılmaz.
+PyTgCalls canlı ses bağlantısı ve Gemini ses akışı ayrı entegrasyon adımıdır.
+Özel davet linkiyle gruba katılma, Telegram hesabının daveti kullanma iznine bağlıdır.
