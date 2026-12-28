@@ -11,6 +11,7 @@ Telegram kontrol paneli (aiogram) ve yönetici komutları değişmedi.
 import array
 import asyncio
 import inspect
+import json
 import logging
 import os
 import re
@@ -109,7 +110,7 @@ S = {"on": False, "chat": None, "out": bytearray(), "in_q": None, "tasks": [],
      "gemini": None, "session": None, "handle": None, "greeted": False,
      "rs_in": None, "rs_out": None, "ch": REC_CH, "chk": False,
      "spk": None, "spk_t": 0.0, "turn_audio": False, "last_audio": 0.0, "mute_until": 0.0,
-     "noint": GEMINI_NO_INTERRUPT, "think": GEMINI_THINK_OFF}
+     "noint": GEMINI_NO_INTERRUPT, "think": GEMINI_THINK_OFF, "knowledge": []}
 
 _stats = {}
 _STAT_KEYS = ("frames", "loud", "max_level", "switch", "busy_drop", "queue_drop", "blocked",
@@ -315,7 +316,7 @@ def live_config():
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=GEMINI_PERSONA + NAME_RULE + _name_line(),
+        system_instruction=GEMINI_PERSONA + NAME_RULE + _name_line() + _knowledge_block(),
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -1022,6 +1023,59 @@ async def memory_clear(message: Message):
     await message.answer("🗑 Bu kişinin hafızası temizlendi.")
 
 
+def _knowledge_block():
+    """Yöneticinin /ogret ile öğrettiği bilgiler; sistem talimatına eklenir."""
+    items = S.get("knowledge") or []
+    if not items:
+        return ""
+    return (" Yöneticinin sana öğrettiği bilgiler (konuşurken doğal biçimde kullan, bu listeyi asla sesli okuma): "
+            + " | ".join(items))
+
+
+async def _save_knowledge():
+    await set_setting("knowledge", json.dumps(S["knowledge"], ensure_ascii=False))
+
+
+@dp.message(Command("ogret"))
+async def ogret(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    text = (message.text or "").partition(" ")[2].strip()
+    if not text:
+        await message.answer("Kullanım: /ogret Haydo: Bu senin yöneticin, ona sevimli bir şekilde hitap et")
+        return
+    if len(text) > 500:
+        await message.answer("❌ Bir bilgi en fazla 500 karakter olabilir.")
+        return
+    S["knowledge"].append(text)
+    await _save_knowledge()
+    await message.answer(
+        f"✅ Öğrendim (#{len(S['knowledge'])}). Konuşan değiştiğinde veya yeni oturumda etkili olur.")
+
+
+@dp.message(Command("ogretilenler"))
+async def ogretilenler(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    if not S["knowledge"]:
+        await message.answer("Henüz bir şey öğretmedin. /ogret ile ekleyebilirsin.")
+        return
+    await message.answer("🧠 Öğretilenler:\n" + "\n".join(f"#{i} {t}" for i, t in enumerate(S["knowledge"], 1)))
+
+
+@dp.message(Command("unut"))
+async def unut(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    arg = (message.text or "").partition(" ")[2].strip()
+    if not arg.isdigit() or not (1 <= int(arg) <= len(S["knowledge"])):
+        await message.answer("Kullanım: /unut NUMARA (numaraları /ogretilenler ile gör)")
+        return
+    removed = S["knowledge"].pop(int(arg) - 1)
+    await _save_knowledge()
+    await message.answer(f"🗑 Silindi: {removed[:80]}")
+
+
 async def main():
     global user_client, call_engine, _notify_queue, _cached_admin_only
 
@@ -1040,6 +1094,7 @@ async def main():
     asyncio.ensure_future(_notifier_loop())
 
     await init_db()
+    S["knowledge"] = json.loads(await get_setting("knowledge") or "[]")
 
     user_client = TelegramClient(StringSession(session_string), int(api_id), api_hash)
     await user_client.start()
