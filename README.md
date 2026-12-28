@@ -1,24 +1,46 @@
-# Şölenler GPT — Aşama 3: Gerçek sesli sohbete katılma
+# Şölenler GPT — Aşama 4 (ses akışı + Gemini Live)
 
-## Bu aşamadaki özellikler
-- Yönetim botunun KATIL butonu hedef grubu MTProto hesabıyla çözer.
-- PyTgCalls `play(chat_id)` çağrısıyla dosya/ses göndermeden sessiz katılımcı olarak
-  açık sesli sohbete katılmayı dener.
-- AYRIL butonu `leave_call(chat_id)` ile gerçek bağlantıyı kapatır.
-- Aynı anda tek hedef sesli sohbet bağlantısı yönetilir.
-- Telethon oturumu ve PyTgCalls tek bir uzun ömürlü istemci olarak çalışır.
+Bu sürüm, Aşama 3'te test edilen Telethon + Aiogram yönetim panelini korur ve PyTgCalls üzerinden sesli sohbetten gelen PCM karelerini Gemini Live'a aktarır. Gemini'nin ürettiği 24 kHz PCM ses tekrar Telegram sesli sohbetine gönderilir.
 
-## Railway güncellemesi
-1. ZIP içindeki dosyaları GitHub deposunun kök dizinine yükleyip eskileri değiştir.
-2. Railway Variables içindeki mevcut değerleri koru:
-   `BOT_TOKEN`, `ADMIN_ID`, `API_ID`, `API_HASH`, `SESSION_STRING`, `DB_PATH`.
-3. Railway yeniden deploy etsin.
-4. Hedef grup sesli sohbeti açıkken yönetim botunda KATIL'a bas.
-5. Ayrılmak için AYRIL'a bas.
+## Railway değişkenleri
 
-## Notlar
-- Bu sürüm yalnızca sesli sohbete sessiz katılım ve ayrılma bağlantısını kurar.
-- Gemini'ye ses aktarma, konuşmayı yazıya çevirme ve Gemini'nin sesli cevap üretmesi
-  henüz bu aşamada yoktur.
-- PyTgCalls ve Telethon'un güncel sürümleri Python 3.10+ gerektirir.
-- Session String gizlidir; GitHub'a veya sohbetlere koymayın.
+Aşama 3'teki değişkenleri koruyun:
+
+- `BOT_TOKEN`
+- `ADMIN_ID`
+- `API_ID`
+- `API_HASH`
+- `SESSION_STRING`
+- `DB_PATH=/data/solenler.db`
+
+Ekleyin:
+
+- `GEMINI_API_KEY` — Google AI Studio API anahtarı
+- `GEMINI_MODEL=gemini-live-2.5-flash-native-audio`
+- `GEMINI_VOICE=Aoede`
+- `GEMINI_PERSONA` — isteğe bağlı karakter talimatı
+- `REC_CHANNELS=1` — gelen akış mono ise; stereo akışta `2` yapın
+- `VAD_THRESHOLD=250` — ses algılama eşiği
+
+Railway Volume `/data` yoluna bağlı kalmalı. Session String ve API anahtarlarını kaynak koda yazmayın.
+
+## Kullanım
+
+1. ZIP içeriğini GitHub deposundaki Aşama 3 dosyalarının yerine yükleyin.
+2. Railway Variables değerlerini kontrol edin ve yeniden deploy edin.
+3. Bot panelinde `/start` açın, gerekirse `/setgroup -100...` ile hedefi kaydedin.
+4. Önce grupta sesli sohbetin açık olduğundan emin olun.
+5. `KATIL` düğmesine basın. Bot, sesin Gemini'ye aktarılacağını gruba mesajla bildirir; ardından gelen ses akışını açar.
+6. `AYRIL` düğmesi Gemini görevlerini kapatır ve sesli sohbetten çıkar.
+
+## Önemli sınırlamalar — bu aşama
+
+- Bu sürüm gerçek gelen ses → Gemini → Telegram ses çıkışı prototipidir. Telegram SSRC kaynağını doğrulanmış Telegram kullanıcı ID'sine eşleyen katman henüz ekli değildir. Bu nedenle konuşmacı adıyla hitap etme ve yöneticiye özel konuşma henüz tamamlanmış değildir.
+- Güvenlik için `YÖNETİCİ MODU` açıldığında kimliği doğrulanamayan ses işlenmez; mod açıkken bot cevap vermeyecektir.
+- Sesli sohbet katılımcıları, seslerinin Gemini hizmetine aktarıldığını bilmelidir. Bot ham ses dosyası kaydetmez.
+- İlk testte kısa bir cümle söyleyin. Railway loglarında `Gelen ses kaydı` ve `Gemini Live bağlantısı kuruldu` kayıtlarını kontrol edin.
+- PyTgCalls sürümüne/akış kanal sayısına göre `REC_CHANNELS` ayarı gerekebilir. Ses algılanmıyorsa logları paylaşın; Session String veya API anahtarı paylaşmayın.
+
+## Hafıza
+
+Aşama 3'teki yönetici hafıza komutları korunmuştur. Bu sürüm henüz sesli konuşmaları otomatik olarak kalıcı hafızaya yazmaz.
