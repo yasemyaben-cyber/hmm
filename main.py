@@ -100,10 +100,30 @@ _stats = {
     "out_bytes": 0,
     "out_drop": 0,
     "send_errors": 0,
+    "gem_silence": 0,     # silence chunks sent to keep Gemini's stream realtime
 }
 _attr_reported = set()
 _notify_queue = None      # created in main()
 _blocked_notified = False
+_greet_queue = None       # created at each audio session start
+_last_greet_at = 0.0
+GREET_COOLDOWN = 60.0     # seconds between greetings for new speakers
+GREET_PROMPT = (
+    "Sesli sohbete biri katıldı veya yeni biri konuşmaya başladı. "
+    "Sıcak, kısa bir Türkçe selam ver (1-2 cümle). Kişinin adını veya kimliğini uydurma."
+)
+
+
+def _request_greeting(reason: str):
+    global _last_greet_at
+    now = time.monotonic()
+    if _greet_queue is None or now - _last_greet_at < GREET_COOLDOWN:
+        return
+    _last_greet_at = now
+    try:
+        _greet_queue.put_nowait(reason)
+    except asyncio.QueueFull:
+        pass
 
 
 def notify(text: str):
@@ -213,13 +233,13 @@ async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
             continue
         if level > _stats["max_level"]:
             _stats["max_level"] = level
-        if level < VAD_THRESHOLD:
-            continue
-        _stats["loud"] += 1
+        is_loud = level >= VAD_THRESHOLD
+        if is_loud:
+            _stats["loud"] += 1
 
         # Some PyTgCalls builds expose the incoming stream as stereo even when
         # REC_CHANNELS was left at its mono default. Detect duplicated stereo.
-        if _input_channels == 1 and len(raw) >= 8:
+        if is_loud and _input_channels == 1 and len(raw) >= 8:
             try:
                 samples = array.array("h", raw[:len(raw) // 4 * 4])
                 left, right = samples[0::2], samples[1::2]
@@ -230,16 +250,18 @@ async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
             except Exception:
                 pass
 
-        # Do not mix two people into one utterance. Select one active source;
-        # switch only after a short pause to reduce cross-talk.
-        if _active_ssrc is None or now - _active_ssrc_at > SPEAKER_HOLD_SECONDS:
+        # Do not mix two people into one utterance. Only loud frames count as speech,
+        # so a quiet frame from someone else cannot steal the active slot.
+        if is_loud and (_active_ssrc is None or now - _active_ssrc_at > SPEAKER_HOLD_SECONDS):
             if _active_ssrc is not None and _active_ssrc != ssrc:
                 _stats["ssrc_switch"] += 1
+                _request_greeting("yeni konuşmacı")
             _active_ssrc = ssrc
             _input_rate_state = None
         if ssrc != _active_ssrc:
             continue
-        _active_ssrc_at = now
+        if is_loud:
+            _active_ssrc_at = now
 
         data = raw
         if _input_channels == 2:
@@ -263,14 +285,31 @@ async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
 
 
 async def _gemini_sender(session):
+    """Stream audio continuously. When nobody speaks, send silence so Gemini can detect end-of-turn."""
+    silence = b"\x00" * 3200  # 100 ms of 16 kHz mono 16-bit silence
     while active_chat_id is not None:
-        chunk = await _audio_in.get()
+        try:
+            chunk = await asyncio.wait_for(_audio_in.get(), timeout=0.1)
+        except asyncio.TimeoutError:
+            chunk = silence
+            _stats["gem_silence"] += 1
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
         )
         _stats["gem_in"] += 1
         if _stats["gem_in"] == 1:
             notify(f"DIAG Gemini'ye ilk ses parçası gönderildi ({len(chunk)} bayt)")
+
+
+async def _greeter(session):
+    """Ask Gemini to greet the room when the bot connects or a new person starts speaking."""
+    while True:
+        reason = await _greet_queue.get()
+        await session.send_client_content(
+            turns=types.Content(role="user", parts=[types.Part(text=GREET_PROMPT)]),
+            turn_complete=True,
+        )
+        notify(f"DIAG selam isteği gönderildi: {reason}")
 
 
 async def _gemini_receiver(session):
@@ -337,11 +376,13 @@ async def _gemini_session_loop():
                 _gemini_session = session
                 failures = 0
                 notify(f"DIAG Gemini Live bağlandı: {GEMINI_MODEL} ({GEMINI_API_VERSION})")
+                _greet_queue.put_nowait("bağlantı")
                 sender = asyncio.create_task(_gemini_sender(session))
                 receiver = asyncio.create_task(_gemini_receiver(session))
+                greeter = asyncio.create_task(_greeter(session))
                 try:
                     done, pending = await asyncio.wait(
-                        [sender, receiver], return_when=asyncio.FIRST_COMPLETED
+                        [sender, receiver, greeter], return_when=asyncio.FIRST_COMPLETED
                     )
                     for task in done:
                         exc = task.exception()
@@ -350,7 +391,8 @@ async def _gemini_session_loop():
                 finally:
                     sender.cancel()
                     receiver.cancel()
-                    await asyncio.gather(sender, receiver, return_exceptions=True)
+                    greeter.cancel()
+                    await asyncio.gather(sender, receiver, greeter, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -421,7 +463,7 @@ async def _diag_loop(chat_id: int):
 
 async def _start_audio_ai(chat_id: int):
     global _audio_in, _audio_out, _audio_tasks, _gemini_client
-    global _active_ssrc, _active_ssrc_at, _input_rate_state, _output_rate_state, _blocked_notified
+    global _active_ssrc, _active_ssrc_at, _input_rate_state, _output_rate_state, _blocked_notified, _greet_queue
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY Railway değişkeni eksik.")
     if call_engine is None:
@@ -433,6 +475,7 @@ async def _start_audio_ai(chat_id: int):
         _stats[key] = 0
     _attr_reported.clear()
     _blocked_notified = False
+    _greet_queue = asyncio.Queue(maxsize=5)
 
     _audio_in = asyncio.Queue(maxsize=100)
     _audio_out = asyncio.Queue(maxsize=100)
