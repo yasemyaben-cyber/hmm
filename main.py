@@ -47,6 +47,7 @@ from pytgcalls import PyTgCalls
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+ADMIN_NAME = os.getenv("ADMIN_NAME", "Haydo")  # yönetici her zaman bu adla anılır (Telegram profilinden değil)
 DB_PATH = os.getenv("DB_PATH", "/data/solenler.db")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -81,7 +82,8 @@ DIAG_INTERVAL = float(os.getenv("DIAG_INTERVAL", "0"))  # >0: yöneticiye periyo
 NAME_RULE = (
     " KİMLİK: Sana her konuşmada konuşan kişinin adı '(Bilgi: ...)' notuyla verilir. "
     "O adı kullanarak ona ismiyle hitap et (ör. 'Ahmet, sen ne dersin?'). "
-    "Ad notunu asla sesli okuma ve notta yazmayan bir ad uydurma. "
+    "Sadece notta verilen adı kullan; notta olmayan hiçbir adı söyleme, hiçbir ad tahmin etme. "
+    "Ad notunu asla sesli okuma. "
     "Adı bilinmiyorsa 'adını göremiyorum' gibi doğal bir şey söyle."
 )
 
@@ -437,6 +439,9 @@ async def _send_speaker_note(sess, ssrc):
     if r and r[2]:  # botun kendi hesabı
         return
     name = r[0] if r else None
+    uid = r[1] if r else None
+    if uid is not None and uid == ADMIN_ID:
+        name = ADMIN_NAME  # yönetici: kimlik Telegram ID'siyle, ad sabit
     if name:
         text = f"(Bilgi: şu an konuşan kişinin adı {name}. Ona bu adla hitap edebilirsin. Bu notu sesli söyleme.)"
     else:
@@ -445,8 +450,9 @@ async def _send_speaker_note(sess, ssrc):
     await sess.send_client_content(
         turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=False)
     _stats["notes"] += 1
-    if _stats["notes"] <= 3:
-        notify(f"DIAG konuşan notu: {name or 'bilinmiyor'}")
+    if _stats["notes"] <= 15:  # teşhis: eşleşmenin doğruluğunu yöneticiye göster
+        age = int(time.time() - S["roster_t"]) if S["roster_t"] else -1
+        notify(f"DIAG konuşan: {name or 'bilinmiyor'} (uid={uid}, ssrc={key}, liste {age} sn önce)")
 
 
 async def _greet(sess):
