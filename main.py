@@ -279,8 +279,9 @@ async def g_send(sess):
         else:
             if not isinstance(item, tuple):
                 quiet_until = time.time() + 1.5
-        if isinstance(item, tuple):  # konuşan değişti: adını bildir (bu kişinin sesinden önce)
-            await _send_speaker_note(sess, item[1])
+        if isinstance(item, tuple):  # konuşan değişti (bu kişinin sesinden önce)
+            if await _on_speaker_marker(item[1]):
+                return  # oturum yeniden kurulacak; sonraki ses kuyrukta bekler
             continue
         chunk, note_after = item, None
         while len(chunk) < 1280 and not q.empty():  # küçük parçaları birleştir
@@ -290,8 +291,8 @@ async def g_send(sess):
                 break
             chunk += nxt
         await sess.send_realtime_input(audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}"))
-        if note_after is not None:
-            await _send_speaker_note(sess, note_after[1])
+        if note_after is not None and await _on_speaker_marker(note_after[1]):
+            return
         _stats["gem_in"] += 1
         if _stats["gem_in"] == 1:
             notify("DIAG Gemini'ye ilk ses gönderildi")
@@ -309,7 +310,7 @@ def live_config():
     t = types
     kw = dict(
         response_modalities=["AUDIO"],
-        system_instruction=GEMINI_PERSONA + NAME_RULE,
+        system_instruction=GEMINI_PERSONA + NAME_RULE + _name_line(),
         speech_config=t.SpeechConfig(voice_config=t.VoiceConfig(
             prebuilt_voice_config=t.PrebuiltVoiceConfig(voice_name=GEMINI_VOICE))),
         input_audio_transcription=t.AudioTranscriptionConfig(),
@@ -437,8 +438,14 @@ async def _roster_loop():
         await asyncio.sleep(4)
 
 
-async def _send_speaker_note(sess, ssrc):
-    """Konuşanın adını, sesi Gemini'ye ulaşmadan önce bir bağlam notu olarak gönderir."""
+def _name_line():
+    """Oturum kurulurken sistem talimatına konan adı (en güvenilir yol)."""
+    n = S.get("session_name")
+    return f" Şu an konuşan kişinin adı {n}. Ona bu adla hitap et; başka ad kullanma." if n else ""
+
+
+async def _name_for(ssrc):
+    """Konuşanın adı (yönetici için sabit ad). Bilinmiyorsa None."""
     key = ssrc & 0xFFFFFFFF
     if key not in S["roster"] and time.time() - S["roster_t"] > 1.0:
         try:
@@ -446,24 +453,26 @@ async def _send_speaker_note(sess, ssrc):
         except Exception:
             pass
     r = S["roster"].get(key)
-    if r and r[2]:  # botun kendi hesabı
-        return
-    name = r[0] if r else None
-    uid = r[1] if r else None
-    if uid is not None and uid == ADMIN_ID:
-        name = ADMIN_NAME  # yönetici: kimlik Telegram ID'siyle, ad sabit
-    if name:
-        text = (f"(Bilgi: şu an konuşan kişi {name}. Bu not önceki tüm ad notlarının yerine geçer; "
-                f"sadece '{name}' adını kullan. Bu notu sesli söyleme.)")
-    else:
-        text = ("(Bilgi: şu an konuşan kişinin adı BİLİNMİYOR. Önceki notlardaki adları kullanma, "
-                "ad uydurma. Bu notu sesli söyleme.)")
-    await sess.send_client_content(
-        turns=types.Content(role="user", parts=[types.Part(text=text)]), turn_complete=False)
+    if r is None or r[2]:  # bilinmiyor veya botun kendi hesabı
+        return None, None, key
+    if r[1] is not None and r[1] == ADMIN_ID:
+        return ADMIN_NAME, r[1], key
+    return r[0], r[1], key
+
+
+async def _on_speaker_marker(ssrc):
+    """Konuşan değişince adına bakar. Ad değiştiyse True döner: oturum yeniden kurulur,
+    böylece eski adlar ve bağlam yeni kişiye taşınmaz."""
+    name, uid, key = await _name_for(ssrc)
     _stats["notes"] += 1
-    if _stats["notes"] <= 15:  # teşhis: eşleşmenin doğruluğunu yöneticiye göster
+    if _stats["notes"] <= 15:  # teşhis: eşleşmeyi yöneticiye göster
         age = int(time.time() - S["roster_t"]) if S["roster_t"] else -1
         notify(f"DIAG konuşan: {name or 'bilinmiyor'} (uid={uid}, ssrc={key}, liste {age} sn önce)")
+    if name == S["session_name"]:
+        return False
+    S["session_name"], S["handle"] = name, None
+    notify(f"DIAG oturum yeniden açılıyor, konuşan: {name or 'bilinmiyor'}")
+    return True
 
 
 async def _greet(sess):
@@ -611,7 +620,7 @@ async def _start_audio_ai(chat_id: int, entity=None):
     _err_count.clear()
     S.update(on=True, chat=chat_id, entity=entity, out=bytearray(), in_q=asyncio.Queue(),
              notes=asyncio.Queue(), roster={}, roster_t=0.0, roster_lock=asyncio.Lock(), gcall=None,
-             handle=None, greeted=False,
+             handle=None, greeted=False, session_name=None,
              session=None, rs_in=None, rs_out=None, ch=REC_CH, chk=False, spk=None, spk_t=0.0,
              turn_audio=False, last_audio=0.0, mute_until=0.0,
              noint=GEMINI_NO_INTERRUPT, think=GEMINI_THINK_OFF,
