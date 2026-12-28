@@ -1,4 +1,5 @@
 import asyncio
+import array
 import logging
 import os
 import re
@@ -60,22 +61,97 @@ AUDIO_OUTPUT_RATE = 24000
 AUDIO_FRAME_BYTES = 960  # 20 ms, 24 kHz, mono, signed 16-bit PCM
 VAD_THRESHOLD = int(os.getenv("VAD_THRESHOLD", "250"))
 SPEAKER_HOLD_SECONDS = float(os.getenv("SPEAKER_HOLD_SECONDS", "1.2"))
+DIAG_INTERVAL = float(os.getenv("DIAG_INTERVAL", "15"))  # seconds between admin status reports
 
 _audio_in = None
 _audio_out = None
 _audio_tasks = []
 _gemini_client = None
 _gemini_session = None
-_audio_lock = asyncio.Lock()
 _active_ssrc = None
 _active_ssrc_at = 0.0
 _input_rate_state = None
 _output_rate_state = None
 _input_channels = int(os.getenv("REC_CHANNELS", "1"))
-_audio_stats = {"frames": 0, "input_bytes": 0, "output_bytes": 0}
 _cached_admin_only = False
 
+# ---------------------------------------------------------------------------
+# Debug plumbing: every silent drop is counted, and important events are
+# forwarded to the admin's Telegram chat (batched, so Telegram does not rate-limit).
+# ---------------------------------------------------------------------------
 
+_stats = {
+    "cb": 0,              # PyTgCalls frame callbacks received
+    "frames_seen": 0,     # individual frames inside callbacks
+    "loud": 0,            # frames above VAD threshold
+    "max_level": 0,       # max RMS in the current report interval
+    "ssrc_switch": 0,     # active speaker changes
+    "queue_drop": 0,      # input chunks dropped because Gemini was behind
+    "blocked": 0,         # frames dropped because admin mode is on
+    "attr_error": 0,      # attribute-name mismatches with the PyTgCalls version
+    "stereo_detect": 0,
+    "gem_in": 0,          # audio chunks sent to Gemini
+    "gem_bytes": 0,       # audio bytes received from Gemini
+    "gem_turns": 0,       # model turns received from Gemini
+    "gem_text": 0,        # transcripts logged so far
+    "gem_first": 0,       # first-audio notice sent
+    "interrupts": 0,
+    "out_frames": 0,      # 20 ms frames sent to Telegram
+    "out_bytes": 0,
+    "out_drop": 0,
+    "send_errors": 0,
+}
+_attr_reported = set()
+_notify_queue = None      # created in main()
+_blocked_notified = False
+
+
+def notify(text: str):
+    """Log locally and queue a copy for the admin's Telegram chat (never blocks)."""
+    log.info(text)
+    if _notify_queue is None:
+        return
+    try:
+        _notify_queue.put_nowait(text)
+    except asyncio.QueueFull:
+        pass
+
+
+async def _notifier_loop():
+    while True:
+        first = await _notify_queue.get()
+        batch = [first]
+        await asyncio.sleep(2)
+        while not _notify_queue.empty() and len(batch) < 15:
+            batch.append(_notify_queue.get_nowait())
+        try:
+            await bot.send_message(ADMIN_ID, ("🛠 DEBUG\n" + "\n".join(batch))[:4000])
+        except Exception:
+            log.exception("Admin debug mesajı gönderilemedi")
+
+
+def _public_attrs(obj):
+    return [a for a in dir(obj) if not a.startswith("_")][:40]
+
+
+def _report_attr_error(where: str, obj):
+    _stats["attr_error"] += 1
+    if where not in _attr_reported:
+        _attr_reported.add(where)
+        notify(f"HATA alan bulunamadı: {where}\nNesne: {type(obj).__name__}\nMevcut alanlar: {_public_attrs(obj)}")
+
+
+def _task_done(task: asyncio.Task):
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc:
+        notify(f"HATA görev sonlandı: {task.get_name()}: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+# ---------------------------------------------------------------------------
+# Admin mode / speaker gating
+# ---------------------------------------------------------------------------
 
 def _admin_mode_enabled():
     # Until Telegram SSRC -> user-ID verification is implemented, fail closed.
@@ -89,17 +165,45 @@ def _speaker_allowed_for_ai():
     return not _admin_mode_enabled()
 
 
+# ---------------------------------------------------------------------------
+# Incoming audio: Telegram voice chat -> Gemini
+# ---------------------------------------------------------------------------
+
 async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
     """Receive raw group-call PCM frames and queue one active speaker at a time."""
-    global _active_ssrc, _active_ssrc_at, _input_rate_state, _input_channels
+    global _active_ssrc, _active_ssrc_at, _input_rate_state, _input_channels, _blocked_notified
+    _stats["cb"] += 1
+    if _stats["cb"] == 1:
+        notify(f"DIAG ilk callback: {type(update).__name__} alanları={_public_attrs(update)}")
+
     if active_chat_id is None or _audio_in is None:
         return
     if not _speaker_allowed_for_ai():
+        _stats["blocked"] += 1
+        if not _blocked_notified:
+            _blocked_notified = True
+            notify("UYARI: Yönetici modu AÇIK, ses işleme kasıtlı olarak durduruldu. Kapatmak için YÖNETİCİ MODU düğmesine bas.")
+        return
+
+    try:
+        frames = update.frames or []
+    except AttributeError:
+        _report_attr_error("update.frames", update)
         return
 
     now = time.monotonic()
-    for frame in getattr(update, "frames", []) or []:
-        raw = getattr(frame, "frame", b"")
+    for frame in frames:
+        _stats["frames_seen"] += 1
+        if _stats["frames_seen"] == 1:
+            notify(f"DIAG ilk kare: {type(frame).__name__} alanları={_public_attrs(frame)}")
+
+        try:
+            raw = frame.frame
+            ssrc = frame.ssrc
+        except AttributeError:
+            _report_attr_error("frame.frame / frame.ssrc", frame)
+            return
+
         raw = raw[:len(raw) - (len(raw) % 2)]
         if not raw:
             continue
@@ -107,25 +211,30 @@ async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
             level = audioop.rms(raw, 2)
         except Exception:
             continue
+        if level > _stats["max_level"]:
+            _stats["max_level"] = level
         if level < VAD_THRESHOLD:
             continue
+        _stats["loud"] += 1
 
         # Some PyTgCalls builds expose the incoming stream as stereo even when
         # REC_CHANNELS was left at its mono default. Detect duplicated stereo.
         if _input_channels == 1 and len(raw) >= 8:
             try:
-                samples = __import__("array").array("h", raw[:len(raw) // 4 * 4])
+                samples = array.array("h", raw[:len(raw) // 4 * 4])
                 left, right = samples[0::2], samples[1::2]
-                if left and sum(abs(a-b) for a, b in zip(left, right)) / len(left) < max(1, level * 0.002):
+                if left and sum(abs(a - b) for a, b in zip(left, right)) / len(left) < max(1, level * 0.002):
                     _input_channels = 2
-                    log.info("Gelen ses biçimi otomatik olarak stereo algılandı.")
+                    _stats["stereo_detect"] += 1
+                    notify("DIAG giriş stereo olarak algılandı, kanal=2")
             except Exception:
                 pass
 
-        ssrc = getattr(frame, "ssrc", None)
         # Do not mix two people into one utterance. Select one active source;
         # switch only after a short pause to reduce cross-talk.
         if _active_ssrc is None or now - _active_ssrc_at > SPEAKER_HOLD_SECONDS:
+            if _active_ssrc is not None and _active_ssrc != ssrc:
+                _stats["ssrc_switch"] += 1
             _active_ssrc = ssrc
             _input_rate_state = None
         if ssrc != _active_ssrc:
@@ -144,14 +253,13 @@ async def _on_incoming_frames(_: PyTgCalls, update: StreamFrames):
         if _audio_in.full():
             try:
                 _audio_in.get_nowait()
+                _stats["queue_drop"] += 1
             except asyncio.QueueEmpty:
                 pass
         try:
             _audio_in.put_nowait(data)
-            _audio_stats["frames"] += 1
-            _audio_stats["input_bytes"] += len(data)
         except asyncio.QueueFull:
-            pass
+            _stats["queue_drop"] += 1
 
 
 async def _gemini_sender(session):
@@ -160,6 +268,9 @@ async def _gemini_sender(session):
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000")
         )
+        _stats["gem_in"] += 1
+        if _stats["gem_in"] == 1:
+            notify(f"DIAG Gemini'ye ilk ses parçası gönderildi ({len(chunk)} bayt)")
 
 
 async def _gemini_receiver(session):
@@ -169,6 +280,7 @@ async def _gemini_receiver(session):
         if not server_content:
             continue
         if getattr(server_content, "interrupted", False):
+            _stats["interrupts"] += 1
             if _audio_out is not None:
                 while not _audio_out.empty():
                     try:
@@ -178,6 +290,7 @@ async def _gemini_receiver(session):
             continue
         model_turn = getattr(server_content, "model_turn", None)
         if model_turn:
+            _stats["gem_turns"] += 1
             for part in model_turn.parts or []:
                 inline = getattr(part, "inline_data", None)
                 audio = getattr(inline, "data", None) if inline else None
@@ -186,13 +299,20 @@ async def _gemini_receiver(session):
                     if _audio_out.qsize() > 80:
                         try:
                             _audio_out.get_nowait()
+                            _stats["out_drop"] += 1
                         except asyncio.QueueEmpty:
                             pass
                     await _audio_out.put(audio)
-                    _audio_stats["output_bytes"] += len(audio)
+                    _stats["gem_bytes"] += len(audio)
+                    if _stats["gem_first"] == 0:
+                        _stats["gem_first"] = 1
+                        notify(f"DIAG Gemini'den ilk ses geldi ({len(audio)} bayt)")
         transcript = getattr(server_content, "output_transcription", None)
         if transcript and getattr(transcript, "text", None):
             log.info("Gemini cevap metni: %s", transcript.text[:300])
+            if _stats["gem_text"] < 3:
+                _stats["gem_text"] += 1
+                notify(f"DIAG Gemini metni: {transcript.text[:200]}")
 
 
 async def _gemini_session_loop():
@@ -216,7 +336,7 @@ async def _gemini_session_loop():
             ) as session:
                 _gemini_session = session
                 failures = 0
-                log.info("Gemini Live bağlantısı kuruldu: %s", GEMINI_MODEL)
+                notify(f"DIAG Gemini Live bağlandı: {GEMINI_MODEL} ({GEMINI_API_VERSION})")
                 sender = asyncio.create_task(_gemini_sender(session))
                 receiver = asyncio.create_task(_gemini_receiver(session))
                 try:
@@ -236,13 +356,18 @@ async def _gemini_session_loop():
         except Exception as exc:
             failures += 1
             log.exception("Gemini Live bağlantı hatası: %s", exc)
+            notify(f"HATA Gemini ({failures}/5): {type(exc).__name__}: {str(exc)[:300]}")
             if failures >= 5:
-                log.error("Gemini bağlantısı 5 kez başarısız oldu; sesli AI durduruluyor.")
+                notify("HATA Gemini 5 kez başarısız oldu; sesli AI durduruluyor.")
                 break
             await asyncio.sleep(min(failures * 2, 10))
         finally:
             _gemini_session = None
 
+
+# ---------------------------------------------------------------------------
+# Outgoing audio: Gemini -> Telegram voice chat
+# ---------------------------------------------------------------------------
 
 async def _telegram_audio_sender(chat_id: int):
     """Send Gemini's 24 kHz mono PCM back to Telegram at 48 kHz stereo."""
@@ -258,14 +383,45 @@ async def _telegram_audio_sender(chat_id: int):
                 pcm24, 2, 1, AUDIO_OUTPUT_RATE, 48000, _output_rate_state
             )
             stereo = audioop.tostereo(pcm48, 2, 1, 1)
-            result = call_engine.send_frame(chat_id, Device.MICROPHONE, stereo)
-            if asyncio.iscoroutine(result):
-                await result
+            try:
+                result = call_engine.send_frame(chat_id, Device.MICROPHONE, stereo)
+                if asyncio.iscoroutine(result):
+                    await result
+                _stats["out_frames"] += 1
+                _stats["out_bytes"] += len(stereo)
+                if _stats["out_frames"] == 1:
+                    notify(f"DIAG ilk çıkış karesi Telegram'a gönderildi ({len(stereo)} bayt)")
+            except Exception as exc:
+                # Previously this exception silently killed the task; now it is counted and reported.
+                _stats["send_errors"] += 1
+                if _stats["send_errors"] <= 3:
+                    notify(f"HATA çıkış kare gönderilemedi: {type(exc).__name__}: {str(exc)[:300]}")
+
+
+# ---------------------------------------------------------------------------
+# Session lifecycle
+# ---------------------------------------------------------------------------
+
+async def _diag_loop(chat_id: int):
+    global _blocked_notified
+    while active_chat_id == chat_id:
+        await asyncio.sleep(DIAG_INTERVAL)
+        s = _stats
+        max_rms = s["max_level"]
+        s["max_level"] = 0
+        notify(
+            f"DIAG {int(DIAG_INTERVAL)}sn | geri çağrı={s['cb']} kare={s['frames_seen']} "
+            f"yüksek={s['loud']} maxRMS={max_rms} eşik={VAD_THRESHOLD} kanal={_input_channels} "
+            f"engel={s['blocked']} kuyruk_düşen={s['queue_drop']} | "
+            f"Gemini giriş={s['gem_in']} ses_alındı={s['gem_bytes']}B tur={s['gem_turns']} | "
+            f"çıkış_kare={s['out_frames']} çıkış_hata={s['send_errors']} "
+            f"çıkış_düşen={s['out_drop']} | alan_hatası={s['attr_error']}"
+        )
 
 
 async def _start_audio_ai(chat_id: int):
     global _audio_in, _audio_out, _audio_tasks, _gemini_client
-    global _active_ssrc, _active_ssrc_at, _input_rate_state, _output_rate_state
+    global _active_ssrc, _active_ssrc_at, _input_rate_state, _output_rate_state, _blocked_notified
     if not GEMINI_API_KEY:
         raise RuntimeError("GEMINI_API_KEY Railway değişkeni eksik.")
     if call_engine is None:
@@ -273,13 +429,17 @@ async def _start_audio_ai(chat_id: int):
     if not hasattr(call_engine, "send_frame"):
         raise RuntimeError("Kurulu PyTgCalls sürümü send_frame desteklemiyor; requirements sürümünü kontrol edin.")
 
+    for key in _stats:
+        _stats[key] = 0
+    _attr_reported.clear()
+    _blocked_notified = False
+
     _audio_in = asyncio.Queue(maxsize=100)
     _audio_out = asyncio.Queue(maxsize=100)
     _active_ssrc = None
     _active_ssrc_at = 0.0
     _input_rate_state = None
     _output_rate_state = None
-    _audio_stats.update(frames=0, input_bytes=0, output_bytes=0)
     _gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": GEMINI_API_VERSION})
 
     # ExternalMedia opens the outgoing microphone stream; RecordStream enables
@@ -290,11 +450,15 @@ async def _start_audio_ai(chat_id: int):
     )
     await call_engine.play(chat_id, stream)
     await call_engine.record(chat_id, RecordStream(True, AudioQuality.HIGH))
+    notify("DIAG PyTgCalls play + record başarılı")
 
     _audio_tasks = [
         asyncio.create_task(_gemini_session_loop(), name="gemini-live"),
         asyncio.create_task(_telegram_audio_sender(chat_id), name="telegram-audio-out"),
+        asyncio.create_task(_diag_loop(chat_id), name="diag-report"),
     ]
+    for task in _audio_tasks:
+        task.add_done_callback(_task_done)
     log.info("Gelen ses kaydı ve Gemini ses çıkışı etkin.")
 
 
@@ -319,6 +483,10 @@ def register_audio_handler():
     async def _frame_handler(client, update):
         await _on_incoming_frames(client, update)
 
+
+# ---------------------------------------------------------------------------
+# Bot UI
+# ---------------------------------------------------------------------------
 
 def panel():
     kb = InlineKeyboardBuilder()
@@ -439,10 +607,23 @@ async def start(message: Message):
     target = await get_setting("target_group")
     target_text = target or "Henüz belirlenmedi"
     await message.answer(
-        "🤖 Şölenler GPT yönetim paneli\\n"
-        f"🎯 Hedef: {target_text}\\n\\n"
+        "🤖 Şölenler GPT yönetim paneli\n"
+        f"🎯 Hedef: {target_text}\n\n"
         "Grup ID'si veya Telegram davet bağlantısı kaydedebilirsin.",
         reply_markup=panel(),
+    )
+
+
+@dp.message(Command("diag"))
+async def diag_cmd(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    lines = [f"{k}={v}" for k, v in _stats.items()]
+    await message.answer(
+        f"🛠 Durum\naktif_sohbet={active_chat_id}\n"
+        f"yönetici_modu={_cached_admin_only}\n"
+        f"kanal={_input_channels}\neşik={VAD_THRESHOLD}\n"
+        f"model={GEMINI_MODEL}\n" + "\n".join(lines)
     )
 
 
@@ -488,17 +669,19 @@ async def voice_join(call: CallbackQuery):
                 raise
 
         await call.message.answer(
-            f"✅ Sesli sohbete katıldım!\\n"
-            f"🎯 Grup: {title}\\n"
-            f"🆔 Grup ID: {chat_id}\\n"
+            f"✅ Sesli sohbete katıldım!\n"
+            f"🎯 Grup: {title}\n"
+            f"🆔 Grup ID: {chat_id}\n"
             "🎧 Gelen ses akışı ve Gemini Live bağlantısı başlatıldı. "
             "İlk denemede konuşmacı adları henüz Telegram kullanıcılarıyla eşleştirilmiyor."
         )
+        notify(f"DIAG sesli sohbete katılındı: {title} ({chat_id}), rapor her {int(DIAG_INTERVAL)} sn")
     except Exception as exc:
         log.exception("Voice chat join failed")
+        notify(f"HATA katılım: {type(exc).__name__}: {str(exc)[:300]}")
         await call.message.answer(
-            "⚠️ Sesli sohbete katılamadım.\\n"
-            f"Hata: {type(exc).__name__}: {exc}\\n\\n"
+            "⚠️ Sesli sohbete katılamadım.\n"
+            f"Hata: {type(exc).__name__}: {exc}\n\n"
             "Sesli sohbetin hâlâ açık olduğunu ve kullanıcı hesabının grupta "
             "bulunduğunu kontrol et."
         )
@@ -548,10 +731,10 @@ async def memory_help(call: CallbackQuery):
         await call.answer("Yetkin yok.", show_alert=True)
         return
     await call.message.answer(
-        "🧠 Hafıza komutları:\\n"
-        "/memory_add KİŞİ_ID | Hatırlanacak bilgi\\n"
-        "/memory_list KİŞİ_ID\\n"
-        "/memory_clear KİŞİ_ID\\n\\n"
+        "🧠 Hafıza komutları:\n"
+        "/memory_add KİŞİ_ID | Hatırlanacak bilgi\n"
+        "/memory_list KİŞİ_ID\n"
+        "/memory_clear KİŞİ_ID\n\n"
         "Örnek: /memory_add 123456 | Kahveyi şekersiz seviyor"
     )
     await call.answer()
@@ -564,9 +747,9 @@ async def set_group(message: Message):
     parts = message.text.split(maxsplit=1)
     if len(parts) != 2:
         await message.answer(
-            "Kullanım örnekleri:\\n"
-            "/setgroup -1001989415915\\n"
-            "/setgroup https://t.me/grupadi\\n"
+            "Kullanım örnekleri:\n"
+            "/setgroup -1001989415915\n"
+            "/setgroup https://t.me/grupadi\n"
             "/setgroup https://t.me/+DavetKodu"
         )
         return
@@ -576,7 +759,7 @@ async def set_group(message: Message):
         await message.answer(f"❌ {exc}")
         return
     await set_setting("target_group", target)
-    await message.answer(f"✅ Hedef kaydedildi: {target}\\nŞimdi KATIL butonuyla grup erişimini kontrol edebilirsin.")
+    await message.answer(f"✅ Hedef kaydedildi: {target}\nŞimdi KATIL butonuyla grup erişimini kontrol edebilirsin.")
 
 
 @dp.message(Command("target"))
@@ -633,7 +816,7 @@ async def memory_list(message: Message):
         await message.answer("Bu kişi için kayıtlı hafıza yok.")
         return
     lines = [f"#{r[0]} — {r[1]} ({r[2]})" for r in rows]
-    await message.answer("🧠 Kayıtlı bilgiler:\\n" + "\\n".join(lines))
+    await message.answer("🧠 Kayıtlı bilgiler:\n" + "\n".join(lines))
 
 
 @dp.message(Command("memory_clear"))
@@ -652,7 +835,7 @@ async def memory_clear(message: Message):
 
 
 async def main():
-    global user_client, call_engine
+    global user_client, call_engine, _notify_queue, _cached_admin_only
 
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN değişkeni eksik.")
@@ -666,6 +849,9 @@ async def main():
         raise RuntimeError(
             "API_ID, API_HASH ve SESSION_STRING Railway Variables içinde eksik."
         )
+
+    _notify_queue = asyncio.Queue(maxsize=200)
+    asyncio.create_task(_notifier_loop(), name="admin-notifier")
 
     await init_db()
 
@@ -681,9 +867,11 @@ async def main():
     call_engine = PyTgCalls(user_client)
     await call_engine.start()
     register_audio_handler()
-    global _cached_admin_only
     _cached_admin_only = (await get_setting("admin_only")) == "1"
-    log.info("Telegram kullanıcı oturumu, PyTgCalls ses motoru ve gelen ses callback'i hazır.")
+    notify(
+        f"DIAG açılış tamam | yönetici_modu={_cached_admin_only} | "
+        f"model={GEMINI_MODEL} | api={GEMINI_API_VERSION} | eşik={VAD_THRESHOLD} | kanal={_input_channels}"
+    )
 
     try:
         await dp.start_polling(bot)
