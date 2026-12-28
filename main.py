@@ -233,7 +233,11 @@ async def on_incoming(update: StreamFrames):
             if S["spk"] is not None:
                 _stats["switch"] += 1
             S["spk"], S["rs_in"] = fr.ssrc, None
-            S["notes"].put_nowait(fr.ssrc)  # konuşan değişti: adını Gemini'ye bildir
+            # Konuşan değişti: önceki kişiye ait bekleyen ses yeni kişiye yazılmasın
+            q_in = S["in_q"]
+            while not q_in.empty():
+                q_in.get_nowait()
+            q_in.put_nowait(("note", fr.ssrc))  # not, yeni kişinin ilk sesinden önce gider
         if S["spk"] is None or fr.ssrc != S["spk"]:
             continue
         if loud:
@@ -258,13 +262,6 @@ async def g_send(sess):
     q = S["in_q"]
     quiet_until = 0.0
     while True:
-        while not S["notes"].empty():  # önce konuşanın adı notu, sonra o kişinin sesi
-            try:
-                await _send_speaker_note(sess, S["notes"].get_nowait())
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                _report_err("konuşan adı notu", e)
         if bot_busy():
             while not q.empty():
                 q.get_nowait()
@@ -272,16 +269,28 @@ async def g_send(sess):
             await asyncio.sleep(0.05)
             continue
         try:
-            chunk = await asyncio.wait_for(q.get(), 0.04)
-            quiet_until = time.time() + 1.5
+            item = await asyncio.wait_for(q.get(), 0.04)
         except asyncio.TimeoutError:
             if time.time() > quiet_until:
                 continue  # uzun süredir ses yok: boşuna istek atma
-            chunk = bytes(6400)  # 200 ms sessizlik @ 16 kHz
+            item = bytes(6400)  # 200 ms sessizlik @ 16 kHz
             _stats["gem_silence"] += 1
+        else:
+            if not isinstance(item, tuple):
+                quiet_until = time.time() + 1.5
+        if isinstance(item, tuple):  # konuşan değişti: adını bildir (bu kişinin sesinden önce)
+            await _send_speaker_note(sess, item[1])
+            continue
+        chunk, note_after = item, None
         while len(chunk) < 1280 and not q.empty():  # küçük parçaları birleştir
-            chunk += q.get_nowait()
+            nxt = q.get_nowait()
+            if isinstance(nxt, tuple):  # not işaretine gelindi: sesi gönder, sonra notu
+                note_after = nxt
+                break
+            chunk += nxt
         await sess.send_realtime_input(audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}"))
+        if note_after is not None:
+            await _send_speaker_note(sess, note_after[1])
         _stats["gem_in"] += 1
         if _stats["gem_in"] == 1:
             notify("DIAG Gemini'ye ilk ses gönderildi")
