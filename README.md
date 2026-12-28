@@ -16,7 +16,8 @@ Aşama 3'teki değişkenleri koruyun:
 Ekleyin:
 
 - `GEMINI_API_KEY` — Google AI Studio API anahtarı
-- `GEMINI_MODEL=gemini-live-2.5-flash-native-audio`
+- `GEMINI_MODEL=gemini-2.5-flash-native-audio-preview-12-2025`
+- `GEMINI_API_VERSION=v1alpha` (gönderdiğin kapsamlı Buse dosyasındaki Live API sürümüyle aynı)
 - `GEMINI_VOICE=Aoede`
 - `GEMINI_PERSONA` — isteğe bağlı karakter talimatı
 - `REC_CHANNELS=1` — gelen akış mono ise; stereo akışta `2` yapın
@@ -32,6 +33,13 @@ Railway Volume `/data` yoluna bağlı kalmalı. Session String ve API anahtarlar
 4. Önce grupta sesli sohbetin açık olduğundan emin olun.
 5. `KATIL` düğmesine basın. Bot, sesin Gemini'ye aktarılacağını gruba mesajla bildirir; ardından gelen ses akışını açar.
 6. `AYRIL` düğmesi Gemini görevlerini kapatır ve sesli sohbetten çıkar.
+
+## Bu aşamada yapılan güncelleme
+
+- Önceki hatalı `gemini-live-2.5-flash-native-audio` model adı kaldırıldı. Varsayılan model, gönderdiğin dosyada kullanılan `gemini-2.5-flash-native-audio-preview-12-2025` olarak ayarlandı.
+- Gemini API sürümü `v1alpha` yapıldı; `GEMINI_API_VERSION` ile Railway üzerinden değiştirilebilir.
+- Varsayılan persona Buse karakterine göre güncellendi. Railway Variables içinde eski `GEMINI_PERSONA` değişkeni varsa, o değer kodun varsayılanını ezer; Buse talimatlarının devreye girmesi için bu değişkeni güncelle veya kaldır.
+- Bu paket kaynak kodu ve yapılandırma güncellemesidir; Railway üzerinde canlı Gemini bağlantısı henüz doğrulanmadı.
 
 ## Önemli sınırlamalar — bu aşama
 

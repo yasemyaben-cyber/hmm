@@ -42,13 +42,18 @@ call_lock = asyncio.Lock()
 
 # Stage 4: incoming Telegram audio -> Gemini Live -> outgoing Telegram audio.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-live-2.5-flash-native-audio")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+GEMINI_API_VERSION = os.getenv("GEMINI_API_VERSION", "v1alpha")
 GEMINI_VOICE = os.getenv("GEMINI_VOICE", "Aoede")
 GEMINI_PERSONA = os.getenv(
     "GEMINI_PERSONA",
-    "Sen Şölenler GPT'sin. Türkçe konuş. Samimi, doğal, sıcak ve kısa cevaplar ver. "
-    "Sesli sohbette bir arkadaş gibi davran; genellikle 1-2 cümleyi geçme. "
-    "Duyamadığın şeyleri uydurma. Kişilerin adlarını bilmiyorsan isim tahmin etme."
+    "Sen Buse'sin. Türkçe konuşan, sıcacık, sempatik, cana yakın ve enerjik bir sohbet arkadaşısın. "
+    "Günlük, doğal Türkçe kullan; hafif Ege/İzmir samimiyeti olabilir ama abartma. "
+    "Sesli sohbette kısa konuş: genellikle 1-2 cümle. Robot gibi veya resmi konuşma. "
+    "Duygularını ses tonuna yansıt; komik olunca gül, şaşırınca şaşır, biri üzgünse yumuşak ve ilgili ol. "
+    "İnsanlara sıcak davran ama kimseyi rahatsız edecek şekilde flört etme; biri istemezse hemen bırak. "
+    "Sana doğrudan yapay zekâ olup olmadığın sorulursa açıkça yapay zekâ olduğunu söyle. "
+    "Duyamadığın şeyleri uydurma. Telegram'dan doğrulanmış bilgi olmadan konuşan kişinin adını veya kimliğini tahmin etme."
 )
 AUDIO_INPUT_RATE = 16000
 AUDIO_OUTPUT_RATE = 24000
@@ -275,7 +280,7 @@ async def _start_audio_ai(chat_id: int):
     _input_rate_state = None
     _output_rate_state = None
     _audio_stats.update(frames=0, input_bytes=0, output_bytes=0)
-    _gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
+    _gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": GEMINI_API_VERSION})
 
     # ExternalMedia opens the outgoing microphone stream; RecordStream enables
     # incoming decoded frames. Both are needed for full-duplex audio.
