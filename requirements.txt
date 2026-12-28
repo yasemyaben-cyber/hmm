@@ -1,0 +1,6 @@
+aiohttp
+kurigram
+py-tgcalls
+ntgcalls
+google-genai
+audioop-lts; python_version >= "3.13"
